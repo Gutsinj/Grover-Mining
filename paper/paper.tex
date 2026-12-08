@@ -1,0 +1,156 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}{../figures/}}
+
+\title{Grover Mining Is Not Memoryless: A Small-Scale Simulation of Quantum Proof-of-Work and Fork Risk}
+\author{Jacob Gutsin\\605.728 Quantum Computation}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Proof-of-work mining is essentially unstructured search, so Grover's algorithm gives a quantum miner a quadratic speedup. However, Grover mining is also not memoryless: its chance of success builds up over a run and is only collected when the miner measures. Sattath argued that this gives quantum miners a reason to measure early whenever a competing block arrives, which raises the fork rate. In this project I simulate Grover mining on a toy blockchain in Qiskit, check the success probabilities against theory, and use the measured curves in a simplified fork model. In the model, one quantum miner that measures aggressively raises the fork rate from about 1\% to as high as 27\%, and several quantum miners push it above 75\%. A commit rule based on Sattath's proposed fix brings it back down, but only with a tight timestamp tolerance.
+\end{abstract}
+
+\section{Introduction and Related Work}
+
+In proof-of-work blockchains such as Bitcoin \cite{nakamoto}, a miner has to find a nonce such that the hash of the block header falls below a target. Since there is no better strategy than guessing, mining is essentially unstructured search, which is exactly the setting of Grover's algorithm \cite{grover}. Aggarwal et al.\ \cite{aggarwal} estimated that fast ASIC miners cancel out this quadratic speedup for the foreseeable future, and that the main long-term effect of quantum miners would be a higher difficulty.
+
+Sattath \cite{sattath} pointed out a different problem. A classical miner makes no progress over time, since every hash has the same chance of success. A Grover miner's chance of success grows with each iteration, but it only finds out whether it succeeded when it measures. So when a competing block arrives mid-run, its best response is to measure immediately (aggressive mining) rather than give up its run (peaceful mining). If many miners do this at once, several valid blocks appear at the same height and the chain forks more often. Sattath proposed a timestamp rule that forces miners to commit to their number of iterations in advance, but only conjectured that it works. Nerem and Gaur \cite{nerem} later studied when a single quantum miner should measure and noted that the stale block rate under Sattath's rule is still an open question. Lee, Ray and Santha \cite{lee} study quantum races more generally, and Bailey and Sattath \cite{bailey} show that a small quantum miner can exploit the fact that raising the difficulty by a factor $c$ only makes Grover mining $\sqrt{c}$ times harder.
+
+All of this prior work is analytical. At this moment in time quantum mining is not practical, but the structural difference between quantum and classical search is still worth studying, since it affects how proof-of-work should be designed. This project adds a small simulation with real Grover circuits, so the effects can be seen directly. Specifically, I:
+\begin{enumerate}
+    \item simulate Grover mining on a toy blockchain in Qiskit and check its success probability across iteration counts against theory,
+    \item compare its cost per block and its memorylessness with classical mining, and
+    \item use the measured success curves in a simplified fork model that compares peaceful, aggressive and commit-rule mining.
+\end{enumerate}
+
+\section{Background}
+
+Let the nonce have $n$ bits, so there are $N = 2^n$ candidates per header, and let a nonce be valid if the hash starts with $d$ zero bits. If $M$ nonces are valid, a classical guess succeeds with probability $M/N \approx 2^{-d}$, so a classical miner needs $N/M$ hashes on average. Grover's algorithm \cite{grover, nielsen} starts from the uniform superposition and repeatedly applies the oracle and the diffuser. With $\sin\theta = \sqrt{M/N}$, measuring after $k$ iterations gives a valid nonce with probability
+\begin{equation}
+    P(k) = \sin^2\big((2k+1)\theta\big),
+    \label{eq:pk}
+\end{equation}
+which peaks near $k^* = \lfloor \pi/(4\theta) \rfloor \approx \frac{\pi}{4}\sqrt{N/M}$ and goes back down after that (overshoot). A Grover miner runs $k^*$ iterations, measures, and restarts if it failed, so it needs $k^*/P(k^*)$ oracle calls on average.
+
+The key difference is memorylessness. After any number of failed hashes, a classical miner still expects $N/M$ more. A Grover miner that is $j$ iterations into a run expects
+\begin{equation}
+    (k^* - j) + k^*\,\frac{1 - P(k^*)}{P(k^*)}
+    \label{eq:left}
+\end{equation}
+more oracle calls, which drops during a run and jumps back up after each failed measurement. Its progress only pays off at measurement, so when a competing block arrives at iteration $j$, the miner can either throw away the run or measure and win with probability $P(j)$.
+
+\section{Setup}
+
+\textbf{Toy blockchain and oracle.} Each block has an index, the previous hash, a Merkle root, a timestamp and a nonce, and the proof of work is SHA-256 of the header. I use $n = 8$ ($N = 256$). Over 2000 headers at $d = 4$ the average $M$ was 16.01, matching the expected 16. The oracle is idealized: the valid nonces are found classically and the oracle applies one multi-controlled $Z$ per valid nonce, which I checked against the classical test on all 256 inputs. A reversible SHA-256 oracle is outside the scope of this project. For the main experiments I picked headers with $M = 64, 16, 4, 1$ at $d = 2, 4, 6, 8$. Table~\ref{tab:resources} shows the size of the full circuit at $k^*$ after transpiling to $\{u, cx\}$ gates. The gate count grows with $M$ because the idealized oracle uses one multi-controlled $Z$ per valid nonce, so the easiest difficulty actually has the largest circuit.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{cccccc}
+\toprule
+$d$ & $M$ & $k^*$ & depth & CNOTs & single-qubit gates \\
+\midrule
+2 & 64 & 1 & 10207 & 11050 & 12553 \\
+4 & 16 & 3 & 8009 & 8670 & 9851 \\
+6 & 4 & 6 & 4712 & 5100 & 5798 \\
+8 & 1 & 12 & 3770 & 4080 & 4640 \\
+\bottomrule
+\end{tabular}
+\caption{Grover circuit size at $k^*$ (8 qubits).}
+\label{tab:resources}
+\end{table}
+
+\textbf{Simulation.} Circuits were built in Qiskit \cite{qiskit}, with exact probabilities from the statevector and measured ones from the Aer simulator (2048 shots). For the cost comparison I used 15 headers with $M > 0$ at each $d = 2, \dots, 8$ and mined each 40 times classically and with Grover, counting one oracle call as one hash.
+
+\textbf{Fork model.} Each round is the race for one block height. Classical miners find blocks as a Poisson process with rate $\lambda = 1/600$ per second, and blocks take $\delta = 6$ seconds to reach everyone. Each quantum miner starts its run when it hears the previous block (a random offset in $[0, \delta]$), its time per iteration varies by $\pm 20\%$ each round, and its success curve $P(j)$ is the measured Aer curve for $d = 8$ ($M = 1$, $k^* = 12$), for example $P(3) = 0.172$, $P(6) = 0.529$ and $P(12) = 1.000$. When the first block is found at $t_1$, any block found before $t_1 + \delta$ competes with it. At $t_1 + \delta$, a quantum miner $j$ iterations into its run either abandons it (\textbf{peaceful}), measures and wins with probability $P(j)$ (\textbf{aggressive}), or measures but only counts the block if it is within a tolerance of its committed measurement time (\textbf{commit}, a simplified version of Sattath's rule, using 10\% of a run unless swept). A round is a fork if two or more valid blocks are found at the same height, and each data point uses 40{,}000 rounds. With only classical miners, the fork rate is $1 - e^{-\lambda\delta} \approx 1.0\%$.
+
+\section{Results}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{success_vs_k.png}
+    \caption{Success probability against Grover iterations $k$. Points are Aer results (2048 shots), lines are Equation~\ref{eq:pk}, and the dotted line marks $k^*$.}
+    \label{fig:success}
+\end{figure}
+
+\textbf{Success probability.} Figure~\ref{fig:success} shows that the statevector probabilities match Equation~\ref{eq:pk} to within $10^{-13}$ and the sampled ones are within 0.02 everywhere. At $k^*$ the success probability is 1.000 for $d = 2$ (here $\theta = \pi/6$), 0.961 for $d = 4$, 0.997 for $d = 6$ and 0.99995 for $d = 8$. Overshoot is clear: at $d = 4$ it drops from 0.961 at $k = 3$ to 0.020 at $k = 6$, which cannot happen with classical guessing.
+
+\begin{figure}[t]
+    \centering
+    \begin{subfigure}{0.34\textwidth}
+        \includegraphics[width=\textwidth]{cost_vs_difficulty.png}
+        \caption{Cost per block.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.64\textwidth}
+        \includegraphics[width=\textwidth]{memorylessness.png}
+        \caption{Memorylessness ($d = 6$, $M = 4$, $k^* = 6$).}
+    \end{subfigure}
+    \caption{(a) Average hashes or oracle calls per block with theoretical values. (b) Left: expected work left relative to a fresh start. Right: chance of having a valid block after $j$ steps.}
+    \label{fig:cost}
+\end{figure}
+
+\textbf{Cost and memorylessness.} In Figure~\ref{fig:cost}(a) the classical cost grows like $2^d$ and the Grover cost like $2^{d/2}$, and both follow theory. At $d = 5$ the classical miner needed 35.8 hashes against 4.3 oracle calls, and at $d = 7$ it was 156.1 against 9.0. Figure~\ref{fig:cost}(b) shows the main idea of the project. The classical miner's expected work left stays the same no matter how much it has done, while the Grover miner's follows Equation~\ref{eq:left}, dropping during each run and resetting after each measurement. Over one run the Grover miner's chance of a valid block, if it measured right then, rises from 0.016 to 0.997. This is what makes early measurement attractive.
+
+\begin{figure}[t]
+    \centering
+    \begin{subfigure}{0.32\textwidth}
+        \includegraphics[width=\textwidth]{forks_by_share.png}
+        \caption{One quantum miner.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.32\textwidth}
+        \includegraphics[width=\textwidth]{forks_by_miners.png}
+        \caption{More quantum miners.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.32\textwidth}
+        \includegraphics[width=\textwidth]{forks_by_tolerance.png}
+        \caption{Commit tolerance.}
+    \end{subfigure}
+    \caption{Fork rates in the simplified model. The dotted line is the classical-only baseline of about 1\%.}
+    \label{fig:forks}
+\end{figure}
+
+\textbf{Fork rates.} In Figure~\ref{fig:forks}(a), with one quantum miner, peaceful mining stays between 1.0\% and 1.7\%, close to the baseline. Aggressive mining peaks at 27.0\% when the quantum miner finds about 28\% of the blocks. It goes down on both sides, since a slow miner is usually early in its run when a classical block arrives, and a fast one usually finds the first block itself. The commit rule keeps the fork rate between 1.0\% and 4.5\%. In Figure~\ref{fig:forks}(b), with a run length of one block interval, aggressive mining goes from 25.2\% with one quantum miner to 66.4\% with two and 80.1\% with six. Quantum miners start their runs at nearly the same time, so when a block arrives they are all at a similar point and many measure valid blocks at once. This same synchronization raises peaceful forks from 1.6\% to 7.2\%, and the commit rule rises to 36.5\% since a 10\% tolerance still accepts blocks measured one iteration early, where $P(11) = 0.98$. Figure~\ref{fig:forks}(c) sweeps the tolerance from 0 (equal to peaceful) to a full run (equal to aggressive). With one quantum miner the fork rate goes from 1.6\% to 4.6\% at 10\% and 25.1\% at a full run, and with four it goes from 5.3\% to 30.0\% and 76.3\%.
+
+\section{Discussion and Conclusion}
+
+The results are consistent with Sattath's argument that the problem comes from Grover's non-memoryless progress, not from its speed: peaceful quantum miners barely change the fork rate, while aggressive ones raise it by more than an order of magnitude, especially when several are synchronized. It is also important that aggressive mining is individually rational. A quantum miner that measures early only gains, since without measuring its run is thrown away anyway, so no single miner has a reason to stay peaceful even though the network as a whole is worse off when everyone measures. The commit rule result needs to be read carefully. In this model it works by not counting early blocks, so at zero tolerance it reduces to peaceful mining by construction. What the model actually measures is how strict the tolerance must be, and the answer is very strict. Bitcoin currently accepts timestamps that are off by up to about two hours, so this supports Sattath's reasoning within the model, but it does not show that his fix works in a real network.
+
+There are several limitations. The oracle is idealized and marks the valid nonces directly instead of computing SHA-256 in the circuit, which is also why its gate counts are so large. The search space is $2^8$ instead of $2^{256}$, and the simulations have no noise. The fork model is simplified, with one block height per round, a fixed propagation delay, and quantum miners that know $M$ and therefore $k^*$. Finally, as Aggarwal et al.\ \cite{aggarwal} show, real quantum mining is not practical today, and the broader question of whether Grover search is practical at all \cite{viamontes} still applies.
+
+There are a few natural extensions. In real mining the miner does not know $M$, so BBHT \cite{bbht} or quantum counting would be needed to choose the number of iterations. A reward and game-theoretic analysis, along the lines of Nerem and Gaur, could find the best $k$ to commit to under the commit rule. The simulations could also be repeated with noise, a reversible hash oracle, and Sattath's full timestamp penalty instead of my simplified version.
+
+In conclusion, Grover mining matches its theoretical success probability and gives the expected quadratic speedup, but it is not memoryless, and in a simplified model that alone is enough to raise the fork rate from about 1\% to as high as 80\% when quantum miners measure aggressively.
+
+\medskip
+\noindent\textbf{Code.} \url{https://github.com/YOUR-USERNAME/grover-mining}
+
+{\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0pt}
+\bibitem{nakamoto} S. Nakamoto, ``Bitcoin: A peer-to-peer electronic cash system,'' 2008.
+\bibitem{grover} L. K. Grover, ``A fast quantum mechanical algorithm for database search,'' STOC, 1996. arXiv:quant-ph/9605043.
+\bibitem{nielsen} M. A. Nielsen and I. L. Chuang, \emph{Quantum Computation and Quantum Information}, Cambridge University Press, 2010.
+\bibitem{aggarwal} D. Aggarwal, G. Brennen, T. Lee, M. Santha, and M. Tomamichel, ``Quantum attacks on Bitcoin, and how to protect against them,'' \emph{Ledger}, vol. 3, pp. 68--90, 2018. arXiv:1710.10377.
+\bibitem{sattath} O. Sattath, ``On the insecurity of quantum Bitcoin mining,'' \emph{Int. J. Inf. Secur.}, vol. 19, pp. 291--302, 2020. arXiv:1804.08118.
+\bibitem{nerem} R. R. Nerem and D. R. Gaur, ``Conditions for advantageous quantum Bitcoin mining,'' \emph{Blockchain: Research and Applications}, vol. 4, no. 3, 2023. arXiv:2110.00878.
+\bibitem{lee} T. Lee, M. Ray, and M. Santha, ``Strategies for quantum races,'' ITCS, 2019.
+\bibitem{bailey} B. Bailey and O. Sattath, ``51\% attack via difficulty increase with a small quantum miner,'' arXiv:2403.08023, 2024.
+\bibitem{bbht} M. Boyer, G. Brassard, P. H{\o}yer, and A. Tapp, ``Tight bounds on quantum searching,'' \emph{Fortschritte der Physik}, vol. 46, 1998. arXiv:quant-ph/9605034.
+\bibitem{viamontes} G. F. Viamontes, I. L. Markov, and J. P. Hayes, ``Is quantum search practical?'' 2004. arXiv:quant-ph/0405001.
+\bibitem{qiskit} A. Javadi-Abhari et al., ``Quantum computing with Qiskit,'' arXiv:2405.08810, 2024.
+\end{thebibliography}
+}
+
+\end{document}
